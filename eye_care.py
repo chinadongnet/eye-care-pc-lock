@@ -285,26 +285,19 @@ def should_trigger_break(*, paused: bool, break_open: bool, due: bool) -> bool:
     return bool(due) and not paused and not break_open
 
 
-def save_pause_state(path: Path, state: PauseState) -> None:
-    """只更新暂停字段，保留 config.json 里的其它设置。"""
-    data: dict = {}
-    if path.is_file():
-        with path.open("r", encoding="utf-8") as fh:
-            loaded = json.load(fh)
-        if not isinstance(loaded, dict):
-            raise ValueError("配置文件根节点必须是 JSON 对象")
-        data = loaded
-    else:
-        path.parent.mkdir(parents=True, exist_ok=True)
-    if not state.is_active() or state.kind is None:
-        data["pause_kind"] = None
-        data["pause_until"] = None
-    elif state.kind == PAUSE_KIND_PERMANENT:
-        data["pause_kind"] = PAUSE_KIND_PERMANENT
-        data["pause_until"] = None
-    else:
-        data["pause_kind"] = state.kind
-        data["pause_until"] = state.until
+def _read_json_object(path: Path) -> Optional[dict]:
+    """读取 JSON 对象。文件不存在或内容不是对象时返回 None。"""
+    if not path.is_file():
+        return None
+    with path.open("r", encoding="utf-8") as fh:
+        loaded = json.load(fh)
+    if not isinstance(loaded, dict):
+        return None
+    return loaded
+
+
+def _write_config_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
     tmp = path.with_name(path.name + ".tmp")
     try:
@@ -316,6 +309,71 @@ def save_pause_state(path: Path, state: PauseState) -> None:
                 tmp.unlink()
             except OSError:
                 pass
+
+
+def _saved_pause_fields(path: Path) -> dict:
+    """服务目录里已经写过的暂停字段。读失败时不当作有暂停。"""
+    try:
+        data = _read_json_object(path)
+    except (OSError, json.JSONDecodeError, ValueError):
+        return {}
+    if not data:
+        return {}
+    return {key: data[key] for key in ("pause_kind", "pause_until") if key in data}
+
+
+def save_pause_state(path: Path, state: PauseState) -> None:
+    """只更新暂停字段，保留 config.json 里的其它设置。"""
+    try:
+        data = _read_json_object(path)
+    except (OSError, json.JSONDecodeError, ValueError):
+        data = None
+    if data is None:
+        if path.is_file():
+            raise ValueError("配置文件根节点必须是 JSON 对象")
+        data = {}
+    if not state.is_active() or state.kind is None:
+        data["pause_kind"] = None
+        data["pause_until"] = None
+    elif state.kind == PAUSE_KIND_PERMANENT:
+        data["pause_kind"] = PAUSE_KIND_PERMANENT
+        data["pause_until"] = None
+    else:
+        data["pause_kind"] = state.kind
+        data["pause_until"] = state.until
+    _write_config_json(path, data)
+
+
+def sync_config_preserving_pause(src: Path, dest: Path) -> None:
+    """把源配置同步到目标，但保留目标里已经保存的暂停。
+
+    macOS 上若源码在 Desktop/Documents/Downloads，LaunchAgent 实际读的是
+    Application Support 里的副本。菜单把暂停写进那份副本。启动脚本和
+    「开机自动启动」会重新复制源配置；这里把目标已有的 pause_kind /
+    pause_until 盖回去，避免重启后暂停消失。源配置里的间隔、文案等仍以源为准。
+    源配置被删掉时，不再保留目标里的旧间隔，但暂停字段会留下。
+    """
+    try:
+        if src.exists() and dest.exists() and src.resolve() == dest.resolve():
+            return
+    except OSError:
+        pass
+    saved = _saved_pause_fields(dest)
+    if src.is_file():
+        try:
+            data = _read_json_object(src)
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            raise ValueError(f"无法读取配置 {src}") from exc
+        if data is None:
+            raise ValueError(f"配置文件根节点必须是 JSON 对象: {src}")
+        data.update(saved)
+        _write_config_json(dest, data)
+        return
+    if saved:
+        _write_config_json(dest, saved)
+        return
+    if dest.is_file():
+        dest.unlink()
 
 
 # ---------------------------------------------------------------------------
@@ -1066,9 +1124,10 @@ def _rewrite_persistent_config_arg(dest: Path) -> None:
 def _mac_sync_service_files(script: Path) -> Path:
     """若脚本在 TCC 目录，同步到 Application Support 并返回服务端脚本路径。
 
-    源目录没有 ``config.json`` 时删掉服务目录里的旧副本，避免回到默认配置后
-    仍读到过期间隔。``-c`` / ``--config`` 指向的文件会一并复制，并把持久参数
-    改写成服务目录中的路径（LaunchAgent 的工作目录不再是源码目录）。
+    源目录没有 ``config.json`` 时去掉服务目录里的旧间隔，避免回到默认配置后
+    仍读到过期间隔；已经写在服务副本里的暂停字段会留下。``-c`` / ``--config``
+    指向的文件会一并同步，并把持久参数改写成服务目录中的路径（LaunchAgent
+    的工作目录不再是源码目录）。
     """
     script = script.resolve()
     service_dir = _mac_service_dir(script)
@@ -1080,17 +1139,18 @@ def _mac_sync_service_files(script: Path) -> Path:
     shutil.copy2(script, service_dir / "eye_care.py")
     src_default = script.parent / "config.json"
     dest_default = service_dir / "config.json"
-    if src_default.is_file():
-        shutil.copy2(src_default, dest_default)
-    elif dest_default.is_file():
-        dest_default.unlink()
+    if src_default.is_file() or dest_default.is_file():
+        sync_config_preserving_pause(src_default, dest_default)
 
     custom = _persistent_config_source(script.parent)
     if custom is not None:
-        if custom.is_file():
-            dest = service_dir / custom.name
-            shutil.copy2(custom, dest)
-            _rewrite_persistent_config_arg(dest)
+        dest = service_dir / custom.name
+        if custom.is_file() or dest.is_file():
+            sync_config_preserving_pause(custom, dest)
+            if dest.is_file():
+                _rewrite_persistent_config_arg(dest)
+            else:
+                _rewrite_persistent_config_arg(custom.resolve())
         else:
             _rewrite_persistent_config_arg(custom.resolve())
     return service_dir / "eye_care.py"

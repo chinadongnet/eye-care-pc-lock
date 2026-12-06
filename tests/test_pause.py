@@ -134,6 +134,91 @@ class PauseStateTests(unittest.TestCase):
         self.assertEqual(cleared["interval_minutes"], 15)
         self.assertEqual(cleared["message"], "远眺\n放松")
 
+    def test_service_sync_keeps_saved_pause(self) -> None:
+        """LaunchAgent 重拷源配置时，服务副本里的暂停不能被盖掉。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "config.json"
+            dest = root / "service" / "config.json"
+            dest.parent.mkdir()
+            src.write_text(
+                json.dumps({"interval_minutes": 15, "title": "护眼"}, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            dest.write_text(
+                json.dumps(
+                    {"interval_minutes": 20, "pause_kind": "permanent", "pause_until": None},
+                    ensure_ascii=False,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            eye_care.sync_config_preserving_pause(src, dest)
+            loaded = json.loads(dest.read_text(encoding="utf-8"))
+            self.assertEqual(loaded["interval_minutes"], 15)
+            self.assertEqual(loaded["title"], "护眼")
+            self.assertEqual(loaded["pause_kind"], "permanent")
+            self.assertIsNone(loaded["pause_until"])
+
+            # 菜单里已经「恢复」的显式 null 不能被源配置里的旧暂停盖回去。
+            dest.write_text(
+                json.dumps({"interval_minutes": 20, "pause_kind": None, "pause_until": None})
+                + "\n",
+                encoding="utf-8",
+            )
+            src.write_text(
+                json.dumps({"interval_minutes": 15, "pause_kind": "permanent", "pause_until": None})
+                + "\n",
+                encoding="utf-8",
+            )
+            eye_care.sync_config_preserving_pause(src, dest)
+            resumed = json.loads(dest.read_text(encoding="utf-8"))
+            self.assertIsNone(resumed["pause_kind"])
+            self.assertEqual(resumed["interval_minutes"], 15)
+            src.write_text(
+                json.dumps({"interval_minutes": 15, "title": "护眼"}, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+
+            custom_src = root / "other.json"
+            custom_dest = root / "service" / "other.json"
+            custom_src.write_text('{"interval_minutes": 12}\n', encoding="utf-8")
+            custom_dest.write_text(
+                '{"interval_minutes": 12, "pause_kind": "8h", "pause_until": 1893456000}\n',
+                encoding="utf-8",
+            )
+            eye_care.sync_config_preserving_pause(custom_src, custom_dest)
+            custom = json.loads(custom_dest.read_text(encoding="utf-8"))
+            self.assertEqual(custom["pause_kind"], "8h")
+            self.assertEqual(custom["pause_until"], 1893456000)
+            self.assertEqual(custom["interval_minutes"], 12)
+
+    def test_removing_source_config_drops_interval_but_keeps_pause(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "missing.json"
+            dest = root / "service.json"
+            dest.write_text(
+                json.dumps(
+                    {
+                        "interval_minutes": 5,
+                        "pause_kind": "permanent",
+                        "pause_until": None,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            eye_care.sync_config_preserving_pause(src, dest)
+            loaded = json.loads(dest.read_text(encoding="utf-8"))
+            self.assertNotIn("interval_minutes", loaded)
+            self.assertEqual(loaded["pause_kind"], "permanent")
+
+            bare = root / "bare.json"
+            bare.write_text('{"interval_minutes": 5}\n', encoding="utf-8")
+            eye_care.sync_config_preserving_pause(root / "also-missing.json", bare)
+            self.assertFalse(bare.exists())
+
     def test_repo_default_config_is_not_paused(self) -> None:
         cfg = eye_care.load_config(eye_care.DEFAULT_CONFIG_PATH)
         self.assertIsNone(cfg.pause_kind)

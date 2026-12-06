@@ -196,7 +196,7 @@ python3 eye_care.py -c /path/to/config.json
 
 同样保留持久 CLI 参数（排除 `--once` / `--demo-seconds` / verbose）。
 
-**注意（macOS TCC）**：若应用放在 `Desktop` / `Documents` / `Downloads`，LaunchAgent 无法直接读取该路径。`start_eye_care.sh` 与菜单「开机自动启动」会把 `eye_care.py`、`config.json`，以及 `-c` / `--config` 指定的配置，同步到 `~/Library/Application Support/eye-care-lock/` 再由 launchd 运行（无 Terminal）。源目录里删掉 `config.json` 后，服务目录里的旧副本也会去掉。写入登录自启的参数会去掉 `--once`、`--demo-seconds` 和 `-v`。日志在该目录的 `eye_care.log`。
+**注意（macOS TCC）**：若应用放在 `Desktop` / `Documents` / `Downloads`，LaunchAgent 无法直接读取该路径。`start_eye_care.sh` 与菜单「开机自动启动」会把 `eye_care.py`、`config.json`，以及 `-c` / `--config` 指定的配置，同步到 `~/Library/Application Support/eye-care-lock/` 再由 launchd 运行（无 Terminal）。重新同步时保留服务副本里已经保存的暂停，间隔和文案仍以源配置为准。源目录里删掉 `config.json` 后，服务目录里的旧间隔会去掉，暂停字段会留下。写入登录自启的参数会去掉 `--once`、`--demo-seconds` 和 `-v`。日志在该目录的 `eye_care.log`。
 
 关闭自启：菜单取消勾选，或 `./stop_eye_care.sh --disable-autostart`（删除 plist 并 bootout）。
 
