@@ -46,8 +46,9 @@ python eye_care.py
 启动后：
 
 - 出现**系统托盘图标**（数字倒计时）
-- 右键托盘：`立即开始休息` / `开机自动启动` / `关于` / `退出`
+- 右键托盘：`立即开始休息` / `暂停 8 小时` / `暂停 1 天` / `暂停 3 天` / `永久暂停` / `恢复` / `开机自动启动` / `关于` / `退出`
 - 悬浮 HUD 也可右键打开同一套菜单
+- 暂停时菜单第一行会写明状态；限时暂停会写恢复的本地时间，永久暂停会写明需手动恢复。托盘图标显示「停」
 - 控制台模式下可用 **Ctrl+C** 退出
 
 ### macOS
@@ -71,8 +72,9 @@ python3 eye_care.py
 启动后：
 
 - 屏幕**右上角菜单栏**出现状态项（剩余分钟数字，或休息中显示「休」；护眼色前景）
-- 点击菜单栏图标：`立即开始休息` / `开机自动启动`（勾选） / `关于` / `退出`
+- 点击菜单栏图标：`立即开始休息` / `暂停 8 小时` / `暂停 1 天` / `暂停 3 天` / `永久暂停` / `恢复` / `开机自动启动`（勾选） / `关于` / `退出`
 - 屏幕右下角仍保留**悬浮倒计时 HUD**；**右键**（或 **Control+点击**）HUD 可打开同一套菜单
+- 暂停时菜单栏图标显示「停」，菜单第一行写明状态和恢复时间（永久暂停则写明需手动恢复）
 - 菜单栏依赖本机 Python 的 **PyObjC AppKit**（Anaconda 通常已有）。若没有 AppKit，程序仍运行，仅 HUD 菜单可用；可选 `pip install pyobjc-framework-Cocoa`
 
 ### 立即测一次遮罩（测完自动退出）
@@ -134,6 +136,10 @@ python3 eye_care.py --demo-seconds 10 --break-seconds 5 -v
 | `lock_workstation` | `true` 时在休息开始真正锁屏（见下节） |
 | `allow_skip` | `true` 时允许倒计时未结束就跳过（会二次确认）；默认强制休息满时长 |
 | `title` / `message` | 遮罩上的中文标题与说明 |
+| `pause_kind` | 菜单写入：`8h`、`1d`、`3d`、`permanent`，或 `null`（未暂停）。不必手改 |
+| `pause_until` | 限时暂停的恢复时刻（Unix 秒，本机本地时间显示）。永久暂停为 `null` |
+
+暂停写回**当前进程读到的那份** `config.json`（或 `-c` / `--config` 指定的文件），其它字段保持不变。重启后只要还没到 `pause_until`，暂停继续有效；永久暂停会一直保持，直到菜单里选「恢复」。到期后下次检查（运行中约每秒，或下次启动）会清掉暂停并重新开始计时。
 
 也可用命令行覆盖（不改文件）：
 
@@ -190,7 +196,7 @@ python3 eye_care.py -c /path/to/config.json
 
 同样保留持久 CLI 参数（排除 `--once` / `--demo-seconds` / verbose）。
 
-**注意（macOS TCC）**：若应用放在 `Desktop` / `Documents` / `Downloads`，LaunchAgent 无法直接读取该路径。`start_eye_care.sh` 与菜单「开机自动启动」会把 `eye_care.py`、`config.json`，以及 `-c` / `--config` 指定的配置，同步到 `~/Library/Application Support/eye-care-lock/` 再由 launchd 运行（无 Terminal）。源目录里删掉 `config.json` 后，服务目录里的旧副本也会去掉。写入登录自启的参数会去掉 `--once`、`--demo-seconds` 和 `-v`。日志在该目录的 `eye_care.log`。
+**注意（macOS TCC）**：若应用放在 `Desktop` / `Documents` / `Downloads`，LaunchAgent 无法直接读取该路径。`start_eye_care.sh` 与菜单「开机自动启动」会把 `eye_care.py`、`config.json`，以及 `-c` / `--config` 指定的配置，同步到 `~/Library/Application Support/eye-care-lock/` 再由 launchd 运行（无 Terminal）。重新同步时保留服务副本里已经保存的暂停，间隔和文案仍以源配置为准。源目录里删掉 `config.json` 后，服务目录里的旧间隔会去掉，暂停字段会留下。写入登录自启的参数会去掉 `--once`、`--demo-seconds` 和 `-v`。日志在该目录的 `eye_care.log`。
 
 关闭自启：菜单取消勾选，或 `./stop_eye_care.sh --disable-autostart`（删除 plist 并 bootout）。
 
@@ -207,10 +213,11 @@ python3 eye_care.py -c /path/to/config.json
 ## 行为说明
 
 1. 启动后在后台计时（Windows 托盘 / macOS 菜单栏 + HUD）
-2. 到达间隔 → 全屏遮罩 + 中文护眼提示 + 倒计时
+2. 到达间隔 → 全屏遮罩 + 中文护眼提示 + 倒计时。若 `lock_workstation` 为真，这时才会锁屏
 3. 默认**不可提前关闭**；倒计时结束后约 1.5 秒自动关闭，也可点「我已休息好」
 4. 若开启 `allow_skip`，可点「跳过」并二次确认
-5. 干净退出：菜单退出或 Ctrl+C，遮罩与状态 UI 一并清理
+5. **暂停**期间不走上面的定时休息，也不会因此锁屏。到点自动恢复，并重新计一整段间隔。永久暂停一直有效，菜单「恢复」才会取消
+6. 干净退出：菜单退出或 Ctrl+C，遮罩与状态 UI 一并清理
 
 ---
 
@@ -243,6 +250,9 @@ Linux 为有限模式（主屏遮罩 + HUD 菜单，无系统托盘 / 无锁屏 
 
 ## 状态菜单
 
-- **立即开始休息**：马上进入一次护眼休息
+- **立即开始休息**：马上进入一次护眼休息（暂停时仍可手动开始这一次）
+- **暂停 8 小时 / 暂停 1 天 / 暂停 3 天**：从选择时起 8 小时、24 小时或 72 小时内不定时休息、不锁屏；菜单会标出恢复的本地时间。再选一次会从当时重新计时
+- **永久暂停**：一直不定时休息、不锁屏，直到选择 **恢复**
+- **恢复**：取消暂停，并重新开始计下一次休息
 - **开机自动启动**：Windows 写 Startup；macOS 写 LaunchAgent；再点一次取消
 - **关于 / 退出**

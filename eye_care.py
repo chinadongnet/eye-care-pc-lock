@@ -21,6 +21,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Callable, List, Optional, Sequence, Tuple
 
@@ -88,6 +89,11 @@ if IS_WINDOWS:
     ID_TRAY_EXIT = 1002
     ID_TRAY_ABOUT = 1003
     ID_TRAY_AUTOSTART = 1004
+    ID_TRAY_PAUSE_8H = 1005
+    ID_TRAY_PAUSE_1D = 1006
+    ID_TRAY_PAUSE_3D = 1007
+    ID_TRAY_PAUSE_FOREVER = 1008
+    ID_TRAY_RESUME = 1009
 
     SM_CXSMICON = 49
     SM_CYSMICON = 50
@@ -121,6 +127,11 @@ class Config:
         "请远眺约 6 米（20 英尺）外，放松眼睛。\n"
         "遵循 20-20-20 法则：每 20 分钟 · 看向 20 英尺外 · 持续 20 秒。"
     )
+    # 暂停由菜单写入同一份 config.json，重启后仍然有效。
+    # pause_kind: "8h" | "1d" | "3d" | "permanent" | None
+    # pause_until: 限时暂停的恢复时刻（Unix 秒）；永久暂停为 None
+    pause_kind: Optional[str] = None
+    pause_until: Optional[int] = None
 
     @classmethod
     def from_dict(cls, data: dict) -> "Config":
@@ -137,6 +148,11 @@ class Config:
             cfg.title = str(data["title"])
         if "message" in data:
             cfg.message = str(data["message"])
+        parsed_pause = pause_state_from_values(
+            data.get("pause_kind"), data.get("pause_until")
+        )
+        cfg.pause_kind = parsed_pause.kind
+        cfg.pause_until = parsed_pause.until
         cfg.validate()
         return cfg
 
@@ -158,6 +174,206 @@ def load_config(path: Path) -> Config:
     if not isinstance(data, dict):
         raise ValueError("配置文件根节点必须是 JSON 对象")
     return Config.from_dict(data)
+
+
+# ---------------------------------------------------------------------------
+# 暂停（写入同一份 config.json，重启后仍有效）
+# ---------------------------------------------------------------------------
+PAUSE_KIND_8H = "8h"
+PAUSE_KIND_1D = "1d"
+PAUSE_KIND_3D = "3d"
+PAUSE_KIND_PERMANENT = "permanent"
+
+# 菜单文案与用户选择一致。1 天 / 3 天按 24 小时 / 72 小时计，从选择时刻起算。
+PAUSE_MENU_LABELS: Tuple[Tuple[str, str], ...] = (
+    (PAUSE_KIND_8H, "暂停 8 小时"),
+    (PAUSE_KIND_1D, "暂停 1 天"),
+    (PAUSE_KIND_3D, "暂停 3 天"),
+    (PAUSE_KIND_PERMANENT, "永久暂停"),
+)
+
+PAUSE_DURATION_SECONDS = {
+    PAUSE_KIND_8H: 8 * 60 * 60,
+    PAUSE_KIND_1D: 24 * 60 * 60,
+    PAUSE_KIND_3D: 3 * 24 * 60 * 60,
+}
+
+# 托盘菜单命令 → 暂停种类。仅 Windows 消息循环使用。
+_TRAY_PAUSE_COMMANDS = {
+    1005: PAUSE_KIND_8H,
+    1006: PAUSE_KIND_1D,
+    1007: PAUSE_KIND_3D,
+    1008: PAUSE_KIND_PERMANENT,
+}
+
+
+@dataclass
+class PauseState:
+    """当前暂停。kind 为空表示未暂停。until 为本地时钟的 Unix 秒。"""
+
+    kind: Optional[str] = None
+    until: Optional[int] = None
+
+    def is_active(self, now: Optional[float] = None) -> bool:
+        if self.kind == PAUSE_KIND_PERMANENT:
+            return True
+        if self.kind not in PAUSE_DURATION_SECONDS or self.until is None:
+            return False
+        if now is None:
+            now = time.time()
+        return now < self.until
+
+    def menu_label(self, now: Optional[float] = None) -> str:
+        """暂停中的菜单状态行：能看出是否暂停，以及何时恢复。"""
+        if not self.is_active(now):
+            return ""
+        if self.kind == PAUSE_KIND_PERMANENT:
+            return "已永久暂停，需手动恢复"
+        stamp = datetime.fromtimestamp(int(self.until)).strftime("%Y-%m-%d %H:%M")
+        return f"已暂停，{stamp} 恢复"
+
+    def hud_detail(self, now: Optional[float] = None) -> str:
+        if not self.is_active(now):
+            return ""
+        if self.kind == PAUSE_KIND_PERMANENT:
+            return "直到手动恢复"
+        stamp = datetime.fromtimestamp(int(self.until)).strftime("%m-%d %H:%M")
+        return f"{stamp} 恢复"
+
+
+def pause_state_from_values(kind: object, until: object) -> PauseState:
+    """从配置字段解析暂停。无法识别的值视为未暂停。"""
+    if kind is None or kind == "":
+        return PauseState()
+    if not isinstance(kind, str):
+        return PauseState()
+    if kind == PAUSE_KIND_PERMANENT:
+        return PauseState(kind=PAUSE_KIND_PERMANENT, until=None)
+    if kind not in PAUSE_DURATION_SECONDS:
+        return PauseState()
+    if until is None or isinstance(until, bool):
+        return PauseState()
+    try:
+        until_i = int(until)
+    except (TypeError, ValueError):
+        return PauseState()
+    return PauseState(kind=kind, until=until_i)
+
+
+def normalize_pause(state: PauseState, now: float) -> Tuple[PauseState, bool]:
+    """限时暂停到期后清掉。返回 (新状态, 是否相对入参有变化)。"""
+    if state.kind is None:
+        return PauseState(), False
+    if state.is_active(now):
+        return state, False
+    return PauseState(), True
+
+
+def start_pause(kind: str, now: float) -> PauseState:
+    """从 now 起暂停。限时选项的 until 是绝对时间，重启后仍可比较。"""
+    if kind == PAUSE_KIND_PERMANENT:
+        return PauseState(kind=PAUSE_KIND_PERMANENT, until=None)
+    duration = PAUSE_DURATION_SECONDS.get(kind)
+    if duration is None:
+        raise ValueError(f"未知暂停选项: {kind}")
+    until = int(now + duration + 0.999)
+    return PauseState(kind=kind, until=until)
+
+
+def should_trigger_break(*, paused: bool, break_open: bool, due: bool) -> bool:
+    """到点、没有正在进行的休息、且未暂停时，才自动开始休息（含锁屏）。"""
+    return bool(due) and not paused and not break_open
+
+
+def _read_json_object(path: Path) -> Optional[dict]:
+    """读取 JSON 对象。文件不存在或内容不是对象时返回 None。"""
+    if not path.is_file():
+        return None
+    with path.open("r", encoding="utf-8") as fh:
+        loaded = json.load(fh)
+    if not isinstance(loaded, dict):
+        return None
+    return loaded
+
+
+def _write_config_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        if tmp.is_file():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def _saved_pause_fields(path: Path) -> dict:
+    """服务目录里已经写过的暂停字段。读失败时不当作有暂停。"""
+    try:
+        data = _read_json_object(path)
+    except (OSError, json.JSONDecodeError, ValueError):
+        return {}
+    if not data:
+        return {}
+    return {key: data[key] for key in ("pause_kind", "pause_until") if key in data}
+
+
+def save_pause_state(path: Path, state: PauseState) -> None:
+    """只更新暂停字段，保留 config.json 里的其它设置。"""
+    try:
+        data = _read_json_object(path)
+    except (OSError, json.JSONDecodeError, ValueError):
+        data = None
+    if data is None:
+        if path.is_file():
+            raise ValueError("配置文件根节点必须是 JSON 对象")
+        data = {}
+    if not state.is_active() or state.kind is None:
+        data["pause_kind"] = None
+        data["pause_until"] = None
+    elif state.kind == PAUSE_KIND_PERMANENT:
+        data["pause_kind"] = PAUSE_KIND_PERMANENT
+        data["pause_until"] = None
+    else:
+        data["pause_kind"] = state.kind
+        data["pause_until"] = state.until
+    _write_config_json(path, data)
+
+
+def sync_config_preserving_pause(src: Path, dest: Path) -> None:
+    """把源配置同步到目标，但保留目标里已经保存的暂停。
+
+    macOS 上若源码在 Desktop/Documents/Downloads，LaunchAgent 实际读的是
+    Application Support 里的副本。菜单把暂停写进那份副本。启动脚本和
+    「开机自动启动」会重新复制源配置；这里把目标已有的 pause_kind /
+    pause_until 盖回去，避免重启后暂停消失。源配置里的间隔、文案等仍以源为准。
+    源配置被删掉时，不再保留目标里的旧间隔，但暂停字段会留下。
+    """
+    try:
+        if src.exists() and dest.exists() and src.resolve() == dest.resolve():
+            return
+    except OSError:
+        pass
+    saved = _saved_pause_fields(dest)
+    if src.is_file():
+        try:
+            data = _read_json_object(src)
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            raise ValueError(f"无法读取配置 {src}") from exc
+        if data is None:
+            raise ValueError(f"配置文件根节点必须是 JSON 对象: {src}")
+        data.update(saved)
+        _write_config_json(dest, data)
+        return
+    if saved:
+        _write_config_json(dest, saved)
+        return
+    if dest.is_file():
+        dest.unlink()
 
 
 # ---------------------------------------------------------------------------
@@ -410,6 +626,7 @@ def _about_summary() -> str:
         f"版本 {APP_VERSION}\n"
         "定时全屏护眼提醒。\n"
         "默认每 20 分钟休息 20 秒。\n"
+        "可在菜单中暂停 8 小时、1 天、3 天或永久暂停。\n"
         "配置见 config.json。"
     )
 
@@ -424,7 +641,10 @@ def _macos_about_body() -> str:
         "配置见同目录 config.json。\n\n"
         "macOS：点击菜单栏剩余分钟数字打开菜单；\n"
         "也可右键（或 Control+点击）悬浮倒计时 HUD。\n\n"
-        "菜单项：立即开始休息 / 开机自动启动 / 关于 / 退出。\n"
+        "菜单项：立即开始休息 / 暂停 8 小时 / 暂停 1 天 /\n"
+        "暂停 3 天 / 永久暂停 / 恢复 / 开机自动启动 / 关于 / 退出。\n"
+        "暂停期间不会定时休息或锁屏；到点自动恢复。\n"
+        "永久暂停会一直保持，直到在菜单里选择「恢复」。\n"
     )
 
 
@@ -904,9 +1124,10 @@ def _rewrite_persistent_config_arg(dest: Path) -> None:
 def _mac_sync_service_files(script: Path) -> Path:
     """若脚本在 TCC 目录，同步到 Application Support 并返回服务端脚本路径。
 
-    源目录没有 ``config.json`` 时删掉服务目录里的旧副本，避免回到默认配置后
-    仍读到过期间隔。``-c`` / ``--config`` 指向的文件会一并复制，并把持久参数
-    改写成服务目录中的路径（LaunchAgent 的工作目录不再是源码目录）。
+    源目录没有 ``config.json`` 时去掉服务目录里的旧间隔，避免回到默认配置后
+    仍读到过期间隔；已经写在服务副本里的暂停字段会留下。``-c`` / ``--config``
+    指向的文件会一并同步，并把持久参数改写成服务目录中的路径（LaunchAgent
+    的工作目录不再是源码目录）。
     """
     script = script.resolve()
     service_dir = _mac_service_dir(script)
@@ -918,17 +1139,18 @@ def _mac_sync_service_files(script: Path) -> Path:
     shutil.copy2(script, service_dir / "eye_care.py")
     src_default = script.parent / "config.json"
     dest_default = service_dir / "config.json"
-    if src_default.is_file():
-        shutil.copy2(src_default, dest_default)
-    elif dest_default.is_file():
-        dest_default.unlink()
+    if src_default.is_file() or dest_default.is_file():
+        sync_config_preserving_pause(src_default, dest_default)
 
     custom = _persistent_config_source(script.parent)
     if custom is not None:
-        if custom.is_file():
-            dest = service_dir / custom.name
-            shutil.copy2(custom, dest)
-            _rewrite_persistent_config_arg(dest)
+        dest = service_dir / custom.name
+        if custom.is_file() or dest.is_file():
+            sync_config_preserving_pause(custom, dest)
+            if dest.is_file():
+                _rewrite_persistent_config_arg(dest)
+            else:
+                _rewrite_persistent_config_arg(custom.resolve())
         else:
             _rewrite_persistent_config_arg(custom.resolve())
     return service_dir / "eye_care.py"
@@ -1129,15 +1351,22 @@ class TrayIcon:
     ICON_MID = ((74, 70, 48), (240, 230, 184))
     ICON_NEAR = ((74, 53, 53), (245, 208, 200))
     ICON_REST = ((46, 69, 80), (178, 223, 219))
+    ICON_PAUSE = ((61, 74, 82), (176, 190, 197))
 
     def __init__(
         self,
         on_break: Callable[[], None],
         on_exit: Callable[[], None],
         tooltip: str = APP_NAME,
+        on_pause: Optional[Callable[[str], None]] = None,
+        on_resume: Optional[Callable[[], None]] = None,
+        get_pause_kind: Optional[Callable[[], Optional[str]]] = None,
     ) -> None:
         self.on_break = on_break
         self.on_exit = on_exit
+        self.on_pause = on_pause
+        self.on_resume = on_resume
+        self.get_pause_kind = get_pause_kind
         self.tooltip = tooltip
         self.status_label = tooltip
         self._thread: Optional[threading.Thread] = None
@@ -1150,9 +1379,11 @@ class TrayIcon:
         self._icon_lock = threading.Lock()
 
     @staticmethod
-    def _colors_for(minutes: int, resting: bool):
+    def _colors_for(minutes: int, resting: bool, paused: bool = False):
         if resting:
             return TrayIcon.ICON_REST
+        if paused:
+            return TrayIcon.ICON_PAUSE
         if minutes <= 5:
             return TrayIcon.ICON_NEAR
         if minutes <= 10:
@@ -1337,13 +1568,19 @@ class TrayIcon:
         user32.ReleaseDC(None, hdc_screen)
         return hicon
 
-    def _apply_icon(self, label: str, resting: bool, minutes: int) -> None:
+    def _apply_icon(self, label: str, resting: bool, minutes: int, paused: bool = False) -> None:
         if not IS_WINDOWS or self._nid is None:
             return
-        key = ("rest" if resting else "min", label)
+        if paused:
+            mode = "pause"
+        elif resting:
+            mode = "rest"
+        else:
+            mode = "min"
+        key = (mode, label)
         if key == self._last_icon_key:
             return
-        bg, fg = self._colors_for(minutes, resting)
+        bg, fg = self._colors_for(minutes, resting, paused=paused)
         try:
             hicon = self._create_number_icon(label, bg, fg)
         except Exception as exc:  # noqa: BLE001
@@ -1371,6 +1608,7 @@ class TrayIcon:
         menu_label: Optional[str] = None,
         minutes: Optional[int] = None,
         resting: bool = False,
+        paused: bool = False,
     ) -> None:
         """更新悬停提示、菜单状态行，以及托盘数字图标。"""
         self.tooltip = tip
@@ -1386,6 +1624,8 @@ class TrayIcon:
             pass
         if resting:
             self._apply_icon("休", True, 0)
+        elif paused:
+            self._apply_icon("停", False, 0, paused=True)
         elif minutes is not None:
             label = str(max(0, int(minutes)))
             if len(label) > 2:
@@ -1482,6 +1722,12 @@ class TrayIcon:
                 cmd = int(wparam) & 0xFFFF
                 if cmd == ID_TRAY_BREAK:
                     self.on_break()
+                elif cmd in _TRAY_PAUSE_COMMANDS:
+                    if self.on_pause is not None:
+                        self.on_pause(_TRAY_PAUSE_COMMANDS[cmd])
+                elif cmd == ID_TRAY_RESUME:
+                    if self.on_resume is not None:
+                        self.on_resume()
                 elif cmd == ID_TRAY_AUTOSTART:
                     want = not is_autostart_enabled()
                     if not set_autostart_enabled(want):
@@ -1585,6 +1831,19 @@ class TrayIcon:
         )
         user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
         user32.AppendMenuW(menu, MF_STRING, ID_TRAY_BREAK, "立即开始休息")
+        user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
+        pause_kind = self.get_pause_kind() if self.get_pause_kind is not None else None
+        for cmd_id, kind, label in (
+            (ID_TRAY_PAUSE_8H, PAUSE_KIND_8H, "暂停 8 小时"),
+            (ID_TRAY_PAUSE_1D, PAUSE_KIND_1D, "暂停 1 天"),
+            (ID_TRAY_PAUSE_3D, PAUSE_KIND_3D, "暂停 3 天"),
+            (ID_TRAY_PAUSE_FOREVER, PAUSE_KIND_PERMANENT, "永久暂停"),
+        ):
+            flags = MF_STRING | (MF_CHECKED if pause_kind == kind else MF_UNCHECKED)
+            user32.AppendMenuW(menu, flags, cmd_id, label)
+        resume_flags = MF_STRING if pause_kind else (MF_STRING | MF_GRAYED | MF_DISABLED)
+        user32.AppendMenuW(menu, resume_flags, ID_TRAY_RESUME, "恢复")
+        user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
         auto_flags = MF_STRING | (MF_CHECKED if is_autostart_enabled() else MF_UNCHECKED)
         user32.AppendMenuW(menu, auto_flags, ID_TRAY_AUTOSTART, "开机自动启动")
         user32.AppendMenuW(menu, MF_STRING, ID_TRAY_ABOUT, "关于")
@@ -1637,9 +1896,15 @@ class MacStatusUI:
         on_break: Callable[[], None],
         on_exit: Callable[[], None],
         tooltip: str = APP_NAME,
+        on_pause: Optional[Callable[[str], None]] = None,
+        on_resume: Optional[Callable[[], None]] = None,
+        get_pause_kind: Optional[Callable[[], Optional[str]]] = None,
     ) -> None:
         self.on_break = on_break
         self.on_exit = on_exit
+        self.on_pause = on_pause
+        self.on_resume = on_resume
+        self.get_pause_kind = get_pause_kind
         self.tooltip = tooltip
         self.status_label = tooltip
         self._hud: Optional["CountdownHud"] = None
@@ -1650,7 +1915,7 @@ class MacStatusUI:
         self._menu = None
         self._target = None
         self._delegate = None
-        self._last_title_key: Optional[Tuple[str, bool]] = None
+        self._last_title_key: Optional[Tuple[str, bool, bool]] = None
         self._pump_job: Optional[str] = None
         self._action_poll_job: Optional[str] = None
         # AppKit menu callbacks MUST NOT call root.after / Tk.
@@ -1661,6 +1926,7 @@ class MacStatusUI:
         self._flash_until: float = 0.0
         self._minutes: Optional[int] = None
         self._resting = False
+        self._paused = False
 
     def attach_hud(self, hud: "CountdownHud") -> None:
         self._hud = hud
@@ -1677,6 +1943,9 @@ class MacStatusUI:
             on_toggle_autostart=self._toggle_autostart,
             get_status_label=lambda: self.status_label,
             get_autostart=is_autostart_enabled,
+            on_pause=self.on_pause,
+            on_resume=self.on_resume,
+            get_pause_kind=self.get_pause_kind,
         )
 
     def start(self) -> None:
@@ -1689,7 +1958,7 @@ class MacStatusUI:
                 self._use_menubar = True
                 LOG.info(
                     "macOS 菜单栏状态项已启用：右上角显示剩余分钟数字"
-                    "（如 20）或休息中「休」；系统自动着色，点击打开菜单；"
+                    "（如 20）、休息中「休」或暂停中「停」；系统自动着色，点击打开菜单；"
                     "悬浮 HUD 亦可右键。"
                 )
                 return
@@ -1699,7 +1968,7 @@ class MacStatusUI:
                 self._use_menubar = False
         LOG.info(
             "macOS：使用悬浮 HUD — 右键（或 Control+点击）打开菜单"
-            "（立即休息 / 开机自启 / 关于 / 退出）。"
+            "（立即休息 / 暂停 / 恢复 / 开机自启 / 关于 / 退出）。"
             "若需菜单栏图标，请使用带 PyObjC AppKit 的 Python"
             "（如 Anaconda，或 pip install pyobjc-framework-Cocoa）。"
         )
@@ -1716,14 +1985,16 @@ class MacStatusUI:
         menu_label: Optional[str] = None,
         minutes: Optional[int] = None,
         resting: bool = False,
+        paused: bool = False,
     ) -> None:
         self.tooltip = tip
         if menu_label is not None:
             self.status_label = menu_label
         self._minutes = minutes
         self._resting = resting
+        self._paused = paused
         if self._use_menubar and self._status_item is not None:
-            self._apply_menubar_status(tip, minutes, resting)
+            self._apply_menubar_status(tip, minutes, resting, paused)
 
     def _start_menubar(self) -> None:
         # 必须先有 tk.Tk()（EyeCareApp 已创建），否则会与 Tk 的 NSApplication 冲突
@@ -1754,6 +2025,21 @@ class MacStatusUI:
             def doBreak_(self, _sender):  # noqa: N802, ANN001
                 ui._enqueue_action("break")
 
+            def doPause8h_(self, _sender):  # noqa: N802, ANN001
+                ui._enqueue_action("pause:8h")
+
+            def doPause1d_(self, _sender):  # noqa: N802, ANN001
+                ui._enqueue_action("pause:1d")
+
+            def doPause3d_(self, _sender):  # noqa: N802, ANN001
+                ui._enqueue_action("pause:3d")
+
+            def doPauseForever_(self, _sender):  # noqa: N802, ANN001
+                ui._enqueue_action("pause:permanent")
+
+            def doResume_(self, _sender):  # noqa: N802, ANN001
+                ui._enqueue_action("resume")
+
             def doAutostart_(self, _sender):  # noqa: N802, ANN001
                 ui._enqueue_action("autostart")
 
@@ -1783,17 +2069,26 @@ class MacStatusUI:
             self.status_label[:64], None, ""
         )
         status_item.setEnabled_(False)
+        status_item.setTag_(100)  # 状态行
         menu.addItem_(status_item)
         menu.addItem_(NSMenuItem.separatorItem())
 
-        for title, action in (
-            ("立即开始休息", "doBreak:"),
-            ("开机自动启动", "doAutostart:"),
-            ("关于", "doAbout:"),
+        for title, action, tag in (
+            ("立即开始休息", "doBreak:", 1),
+            ("暂停 8 小时", "doPause8h:", 111),
+            ("暂停 1 天", "doPause1d:", 112),
+            ("暂停 3 天", "doPause3d:", 113),
+            ("永久暂停", "doPauseForever:", 114),
+            ("恢复", "doResume:", 115),
+            ("开机自动启动", "doAutostart:", 101),
+            ("关于", "doAbout:", 3),
         ):
             mi = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(title, action, "")
             mi.setTarget_(target)
+            mi.setTag_(tag)
             menu.addItem_(mi)
+            if action in ("doBreak:", "doResume:"):
+                menu.addItem_(NSMenuItem.separatorItem())
 
         menu.addItem_(NSMenuItem.separatorItem())
         exit_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
@@ -1832,7 +2127,12 @@ class MacStatusUI:
         self._NSVariableStatusItemLength = NSVariableStatusItemLength
         self._NSImageOnly = NSImageOnly
 
-        self._apply_menubar_status(self.tooltip, self._minutes if self._minutes is not None else 20, False)
+        self._apply_menubar_status(
+            self.tooltip,
+            None if self._paused else (self._minutes if self._minutes is not None else 20),
+            False,
+            self._paused,
+        )
         self._schedule_pump()
 
     def _teardown_menubar(self) -> None:
@@ -1896,9 +2196,11 @@ class MacStatusUI:
             except Exception:  # noqa: BLE001
                 pass
 
-    def _menubar_title(self, minutes: Optional[int], resting: bool) -> str:
+    def _menubar_title(self, minutes: Optional[int], resting: bool, paused: bool = False) -> str:
         if resting:
             return "休"
+        if paused:
+            return "停"
         if minutes is None:
             return "·"
         title = str(max(0, int(minutes)))
@@ -1952,12 +2254,13 @@ class MacStatusUI:
         tip: str,
         minutes: Optional[int],
         resting: bool,
+        paused: bool = False,
     ) -> None:
         item = self._status_item
         if item is None:
             return
-        title = self._menubar_title(minutes, resting)
-        key = (title, resting)
+        title = self._menubar_title(minutes, resting, paused)
+        key = (title, resting, paused)
         button = item.button()
         if button is not None:
             try:
@@ -2028,17 +2331,29 @@ class MacStatusUI:
 
     def _refresh_menu_items(self, menu) -> None:  # noqa: ANN001
         try:
-            count = menu.numberOfItems()
+            count = int(menu.numberOfItems())
             if count < 1:
                 return
-            status = menu.itemAtIndex_(0)
-            if status is not None:
-                status.setTitle_(self.status_label[:64])
-            # 索引：0 状态, 1 分隔, 2 立即, 3 自启, 4 关于, 5 分隔, 6 退出
-            if count > 3:
-                auto = menu.itemAtIndex_(3)
-                if auto is not None:
-                    auto.setState_(1 if is_autostart_enabled() else 0)
+            pause_kind = self.get_pause_kind() if self.get_pause_kind is not None else None
+            checked = {
+                111: pause_kind == PAUSE_KIND_8H,
+                112: pause_kind == PAUSE_KIND_1D,
+                113: pause_kind == PAUSE_KIND_3D,
+                114: pause_kind == PAUSE_KIND_PERMANENT,
+            }
+            for index in range(count):
+                item = menu.itemAtIndex_(index)
+                if item is None:
+                    continue
+                tag = int(item.tag())
+                if tag == 100 or index == 0:
+                    item.setTitle_(self.status_label[:64])
+                elif tag == 101:
+                    item.setState_(1 if is_autostart_enabled() else 0)
+                elif tag in checked:
+                    item.setState_(1 if checked[tag] else 0)
+                elif tag == 115:
+                    item.setEnabled_(pause_kind is not None)
         except Exception:  # noqa: BLE001
             LOG.debug("刷新菜单栏菜单失败", exc_info=True)
 
@@ -2103,6 +2418,15 @@ class MacStatusUI:
                 elif action == "autostart":
                     LOG.info("菜单「开机自动启动」：由 Tk 轮询执行")
                     self._toggle_autostart()
+                elif action == "resume":
+                    LOG.info("菜单「恢复」：由 Tk 轮询执行")
+                    if self.on_resume is not None:
+                        self.on_resume()
+                elif action.startswith("pause:"):
+                    kind = action.split(":", 1)[1]
+                    LOG.info("菜单「暂停 %s」：由 Tk 轮询执行", kind)
+                    if self.on_pause is not None:
+                        self.on_pause(kind)
                 elif action == "about":
                     self._show_about()
                 else:
@@ -2173,6 +2497,7 @@ class CountdownHud:
     COLOR_MID = ("#4A4630", "#F0E6B8")  # 暖杏 6-10
     COLOR_NEAR = ("#4A3535", "#F5D0C8")  # 浅陶 1-5
     COLOR_REST = ("#2E4550", "#B2DFDB")  # 雾青 休息中
+    COLOR_PAUSE = ("#3D4A52", "#B0BEC5")  # 灰蓝 暂停中
 
     def __init__(self, master: tk.Misc) -> None:
         self.win = tk.Toplevel(master)
@@ -2191,6 +2516,9 @@ class CountdownHud:
         self._menu_on_toggle_autostart: Optional[Callable[[], None]] = None
         self._menu_get_status: Optional[Callable[[], str]] = None
         self._menu_get_autostart: Optional[Callable[[], bool]] = None
+        self._menu_on_pause: Optional[Callable[[str], None]] = None
+        self._menu_on_resume: Optional[Callable[[], None]] = None
+        self._menu_get_pause_kind: Optional[Callable[[], Optional[str]]] = None
         self._press_x_root = 0
         self._press_y_root = 0
         self._dragging = False
@@ -2238,6 +2566,9 @@ class CountdownHud:
         on_toggle_autostart: Optional[Callable[[], None]],
         get_status_label: Callable[[], str],
         get_autostart: Callable[[], bool],
+        on_pause: Optional[Callable[[str], None]] = None,
+        on_resume: Optional[Callable[[], None]] = None,
+        get_pause_kind: Optional[Callable[[], Optional[str]]] = None,
     ) -> None:
         """绑定状态菜单（托盘 / 菜单栏之外的备用入口；macOS 亦保留）。"""
         self._menu_on_break = on_break
@@ -2246,6 +2577,9 @@ class CountdownHud:
         self._menu_on_toggle_autostart = on_toggle_autostart
         self._menu_get_status = get_status_label
         self._menu_get_autostart = get_autostart
+        self._menu_on_pause = on_pause
+        self._menu_on_resume = on_resume
+        self._menu_get_pause_kind = get_pause_kind
 
     def _place_bottom_right(self) -> None:
         self.win.update_idletasks()
@@ -2283,6 +2617,21 @@ class CountdownHud:
         menu.add_command(label=status[:64], state="disabled")
         menu.add_separator()
         menu.add_command(label="立即开始休息", command=self._menu_on_break)
+        if self._menu_on_pause is not None:
+            menu.add_separator()
+            pause_kind = self._menu_get_pause_kind() if self._menu_get_pause_kind else None
+            for kind, label in PAUSE_MENU_LABELS:
+                shown = f"{label} ✓" if pause_kind == kind else label
+                menu.add_command(
+                    label=shown,
+                    command=lambda k=kind: self._menu_on_pause(k),  # type: ignore[misc]
+                )
+            if self._menu_on_resume is not None:
+                menu.add_command(
+                    label="恢复",
+                    command=self._menu_on_resume,
+                    state="normal" if pause_kind else "disabled",
+                )
         if self._menu_on_toggle_autostart is not None:
             auto_on = bool(self._menu_get_autostart() if self._menu_get_autostart else False)
             auto_label = "开机自动启动 ✓" if auto_on else "开机自动启动"
@@ -2305,11 +2654,24 @@ class CountdownHud:
         self.lbl_num.configure(fg=fg)
         self.lbl_unit.configure(fg=fg)
 
-    def update(self, remaining_seconds: int, resting: bool) -> None:
+    def update(
+        self,
+        remaining_seconds: int,
+        resting: bool,
+        paused: bool = False,
+        pause_detail: str = "",
+    ) -> None:
         if resting:
             bg, fg = self.COLOR_REST
             self.lbl_num.configure(text="休")
             self.lbl_unit.configure(text="护眼休息中")
+            self._apply_colors(bg, fg)
+            return
+
+        if paused:
+            bg, fg = self.COLOR_PAUSE
+            self.lbl_num.configure(text="停")
+            self.lbl_unit.configure(text=pause_detail or "已暂停")
             self._apply_colors(bg, fg)
             return
 
@@ -2368,19 +2730,22 @@ class HudOnlyStatus:
         menu_label: Optional[str] = None,
         minutes: Optional[int] = None,
         resting: bool = False,
+        paused: bool = False,
     ) -> None:
         self.tooltip = tip
         if menu_label is not None:
             self.status_label = menu_label
-        _ = (minutes, resting)
+        _ = (minutes, resting, paused)
 
 
 # ---------------------------------------------------------------------------
 # 主应用
 # ---------------------------------------------------------------------------
 class EyeCareApp:
-    def __init__(self, config: Config) -> None:
+    def __init__(self, config: Config, config_path: Optional[Path] = None) -> None:
         self.config = config
+        self.config_path = Path(config_path) if config_path is not None else DEFAULT_CONFIG_PATH
+        self.pause = pause_state_from_values(config.pause_kind, config.pause_until)
         self.root = tk.Tk()
         self.root.withdraw()
         self.root.title(APP_NAME)
@@ -2398,7 +2763,16 @@ class EyeCareApp:
             # Windows 托盘可能在非 Tk 线程回调；用 after 切回主线程。
             on_break = lambda: self.root.after(0, self.start_break)
             on_exit = lambda: self.root.after(0, self.request_exit)
-            self.tray = TrayIcon(on_break=on_break, on_exit=on_exit, tooltip=tip)
+            on_pause = lambda kind: self.root.after(0, lambda k=kind: self.pause_for(k))
+            on_resume = lambda: self.root.after(0, self.resume_from_pause)
+            self.tray = TrayIcon(
+                on_break=on_break,
+                on_exit=on_exit,
+                tooltip=tip,
+                on_pause=on_pause,
+                on_resume=on_resume,
+                get_pause_kind=self.active_pause_kind,
+            )
         elif IS_MAC:
             # macOS：AppKit 菜单经 MacStatusUI 动作队列入队，由 Tk 轮询执行。
             # 此处必须传裸回调；禁止再包一层 root.after（AppKit 路径会 SIGABRT）。
@@ -2406,6 +2780,9 @@ class EyeCareApp:
                 on_break=self.start_break,
                 on_exit=self.request_exit,
                 tooltip=tip,
+                on_pause=self.pause_for,
+                on_resume=self.resume_from_pause,
+                get_pause_kind=self.active_pause_kind,
             )
         else:
             self.tray = HudOnlyStatus(
@@ -2462,6 +2839,9 @@ class EyeCareApp:
                 on_toggle_autostart=None,
                 get_status_label=lambda: self.tray.status_label,
                 get_autostart=lambda: False,
+                on_pause=self.pause_for,
+                on_resume=self.resume_from_pause,
+                get_pause_kind=self.active_pause_kind,
             )
         else:
             self.hud.bind_status_menu(
@@ -2471,6 +2851,9 @@ class EyeCareApp:
                 on_toggle_autostart=on_toggle_autostart,
                 get_status_label=lambda: self.tray.status_label,
                 get_autostart=is_autostart_enabled,
+                on_pause=self.pause_for,
+                on_resume=self.resume_from_pause,
+                get_pause_kind=self.active_pause_kind,
             )
 
     def run(self) -> None:
@@ -2484,8 +2867,9 @@ class EyeCareApp:
             self.config.lock_workstation,
             self.config.allow_skip,
         )
+        self._settle_pause_on_start()
         if IS_WINDOWS:
-            LOG.info("系统托盘图标已启用：右键可「立即休息 / 开机自启 / 退出」；HUD 亦可右键。")
+            LOG.info("系统托盘图标已启用：右键可「立即休息 / 暂停 / 恢复 / 开机自启 / 退出」；HUD 亦可右键。")
         elif IS_MAC:
             LOG.info(
                 "macOS：菜单栏状态项（若 AppKit 可用）+ 悬浮 HUD 右键菜单。"
@@ -2495,6 +2879,7 @@ class EyeCareApp:
             LOG.info("有限模式（非 Windows/macOS）。HUD 右键菜单可用；按 Ctrl+C 退出。")
 
         self.tray.start()
+        self._refresh_tray_countdown()
         self._schedule_check()
         try:
             self.root.mainloop()
@@ -2512,12 +2897,89 @@ class EyeCareApp:
                 self.tray._tick_flash_status()
             except Exception:  # noqa: BLE001
                 LOG.debug("drain menu actions failed", exc_info=True)
+        self._expire_pause_if_needed()
         now = time.monotonic()
-        if now >= self._next_break_at and self._overlay is None:
+        if should_trigger_break(
+            paused=self.pause.is_active(),
+            break_open=self._overlay is not None,
+            due=now >= self._next_break_at,
+        ):
             self.start_break()
         self._refresh_tray_countdown()
         # 每秒检查一次，便于托盘“立即休息”与退出及时响应
         self._scheduler_job = self.root.after(1000, self._schedule_check)
+
+    def active_pause_kind(self) -> Optional[str]:
+        """当前仍生效的暂停种类。托盘线程只读，不改状态。"""
+        state = self.pause
+        if state.is_active():
+            return state.kind
+        return None
+
+    def _arm_next_break(self) -> None:
+        self._next_break_at = time.monotonic() + self.config.interval_minutes * 60
+
+    def _persist_pause(self) -> None:
+        try:
+            save_pause_state(self.config_path, self.pause)
+        except Exception:  # noqa: BLE001
+            LOG.exception("保存暂停状态失败：%s", self.config_path)
+
+    def _settle_pause_on_start(self) -> None:
+        state, changed = normalize_pause(self.pause, time.time())
+        if changed:
+            self.pause = state
+            LOG.info("启动时暂停已到期，恢复护眼提醒")
+            self._persist_pause()
+            self._arm_next_break()
+            return
+        if self.pause.is_active():
+            LOG.info("启动时暂停仍然有效：%s", self.pause.menu_label())
+
+    def _expire_pause_if_needed(self) -> None:
+        state, changed = normalize_pause(self.pause, time.time())
+        if not changed:
+            return
+        self.pause = state
+        LOG.info("暂停已到期，恢复护眼提醒")
+        self._persist_pause()
+        self._arm_next_break()
+
+    def pause_for(self, kind: str) -> None:
+        if self._stopping:
+            return
+        try:
+            state = start_pause(kind, time.time())
+        except ValueError:
+            LOG.error("未知暂停选项：%s", kind)
+            return
+        self.pause = state
+        try:
+            self._dismiss_break_for_pause()
+        except Exception:  # noqa: BLE001
+            LOG.exception("暂停时关闭休息遮罩失败")
+        self._persist_pause()
+        LOG.info("已暂停：%s（此期间不触发定时休息或锁屏）", self.pause.menu_label())
+        self._refresh_tray_countdown()
+
+    def resume_from_pause(self) -> None:
+        if self._stopping:
+            return
+        if self.pause.kind is None and not self.pause.is_active():
+            return
+        self.pause = PauseState()
+        self._persist_pause()
+        self._arm_next_break()
+        LOG.info("已恢复护眼提醒，约 %.1f 分钟后休息", self.config.interval_minutes)
+        self._refresh_tray_countdown()
+
+    def _dismiss_break_for_pause(self) -> None:
+        overlay = self._overlay
+        if overlay is None:
+            return
+        overlay.on_closed = None
+        overlay.close()
+        self._overlay = None
 
     def _refresh_tray_countdown(self) -> None:
         if self._overlay is not None:
@@ -2525,6 +2987,16 @@ class EyeCareApp:
             menu = "状态：休息中…"
             remaining = 0
             resting = True
+            paused = False
+            pause_detail = ""
+        elif self.pause.is_active():
+            state = self.pause
+            menu = state.menu_label()
+            tip = f"{APP_NAME}\n{menu}\n暂停期间不会定时休息或锁屏"
+            remaining = 0
+            resting = False
+            paused = True
+            pause_detail = state.hud_detail()
         else:
             remaining = max(0, int(self._next_break_at - time.monotonic() + 0.999))
             minutes, seconds = divmod(remaining, 60)
@@ -2536,13 +3008,21 @@ class EyeCareApp:
             tip = f"{APP_NAME}\n下次休息：{clock}"
             menu = f"下次休息：{clock}"
             resting = False
-        if resting:
+            paused = False
+            pause_detail = ""
+        if resting or paused:
             mins_for_icon = 0
         else:
             mins_for_icon = max(0, (remaining + 59) // 60)
-        self.tray.set_status(tip, menu, minutes=mins_for_icon, resting=resting)
+        self.tray.set_status(
+            tip,
+            menu,
+            minutes=mins_for_icon,
+            resting=resting,
+            paused=paused,
+        )
         try:
-            self.hud.update(remaining, resting)
+            self.hud.update(remaining, resting, paused=paused, pause_detail=pause_detail)
         except Exception:  # noqa: BLE001
             pass
 
@@ -2688,7 +3168,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         LOG.error("%s", exc)
         return 2
 
-    app = EyeCareApp(config)
+    app = EyeCareApp(config, config_path=args.config)
 
     def _sig_handler(_signum, _frame) -> None:  # noqa: ANN001
         app.root.after(0, app.request_exit)

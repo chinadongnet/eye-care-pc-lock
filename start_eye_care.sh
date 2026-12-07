@@ -82,6 +82,12 @@ resolve_under() {
   fi
 }
 
+# 同步配置时保留服务目录里已经保存的暂停（pause_kind / pause_until）。
+sync_config_preserving_pause() {
+  local src="$1" dest="$2"
+  "$PYTHON" -c 'import sys; from pathlib import Path; import eye_care; eye_care.sync_config_preserving_pause(Path(sys.argv[1]), Path(sys.argv[2]))' "$src" "$dest"
+}
+
 # Desktop/Documents/Downloads 受 TCC 保护，launchd 无法 posix_spawn 读取其中脚本
 ensure_service_dir() {
   SERVICE_DIR="$ROOT"
@@ -90,11 +96,7 @@ ensure_service_dir() {
       SERVICE_DIR="$HOME/Library/Application Support/eye-care-lock"
       mkdir -p "$SERVICE_DIR"
       cp -f "$ROOT/eye_care.py" "$SERVICE_DIR/eye_care.py"
-      if [[ -f "$ROOT/config.json" ]]; then
-        cp -f "$ROOT/config.json" "$SERVICE_DIR/config.json"
-      else
-        rm -f "$SERVICE_DIR/config.json"
-      fi
+      sync_config_preserving_pause "$ROOT/config.json" "$SERVICE_DIR/config.json"
       relocate_custom_config
       LOG_FILE="$SERVICE_DIR/eye_care.log"
       echo "提示: 安装目录在 TCC 受限路径，LaunchAgent 将从以下位置运行："
@@ -121,7 +123,7 @@ relocate_custom_config() {
       name="$(basename "$src")"
       dest="$SERVICE_DIR/$name"
       if [[ -f "$src" ]]; then
-        cp -f "$src" "$dest"
+        sync_config_preserving_pause "$src" "$dest"
         rewritten+=("$arg" "$dest")
       else
         rewritten+=("$arg" "$src")
@@ -135,7 +137,7 @@ relocate_custom_config() {
       name="$(basename "$src")"
       dest="$SERVICE_DIR/$name"
       if [[ -f "$src" ]]; then
-        cp -f "$src" "$dest"
+        sync_config_preserving_pause "$src" "$dest"
         rewritten+=("--config=$dest")
       else
         rewritten+=("--config=$src")
