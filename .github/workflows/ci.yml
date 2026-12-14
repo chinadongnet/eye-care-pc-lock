@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tkinter
+        run: sudo apt-get update && sudo apt-get install -y python3-tk
+
+      - name: Check shell scripts
+        run: |
+          bash -n start_eye_care.sh
+          bash -n stop_eye_care.sh
+          bash -n start_eye_care.command
+
+      - name: Test
+        run: python3 -m unittest tests/test_pause.py tests/test_package.py -v
+
+      - name: Package
+        run: python3 scripts/package_release.py --dest dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eye-care-share-zips
+          path: dist/*.zip
+          if-no-files-found: error
