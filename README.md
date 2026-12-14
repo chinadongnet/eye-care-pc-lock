@@ -1,6 +1,6 @@
 # 护眼锁屏助手
 
-版本 **1.0.1**。Windows / macOS 定时护眼工具：默认每 **20 分钟**弹出全屏置顶遮罩，提示按 **20-20-20** 法则远眺休息 **20 秒**，倒计时结束后自动关闭。已发布的 macOS 安装包仍是 1.0.0。
+版本 **1.0.2**。Windows / macOS 定时护眼工具：默认每 **20 分钟**弹出全屏置顶遮罩，提示按 **20-20-20** 法则远眺休息 **20 秒**，倒计时结束后自动关闭。
 
 - 运行环境：Windows 10+ / Windows Server 2022，或 macOS 12+（Apple Silicon / Intel），Python 3.11+（需 tkinter）
 - **无需管理员权限**；默认**无需 pip**（标准库：`tkinter` + `ctypes` + `subprocess`）
@@ -256,3 +256,7 @@ Linux 为有限模式（主屏遮罩 + HUD 菜单，无系统托盘 / 无锁屏 
 - **恢复**：取消暂停，并重新开始计下一次休息
 - **开机自动启动**：Windows 写 Startup；macOS 写 LaunchAgent；再点一次取消
 - **关于 / 退出**
+
+## 发布
+
+推送标签 `vX.Y.Z`（必须和 `VERSION` 一致）后，GitHub Actions 会跑测试、打出 macOS 和 Windows 两个 zip，并发布到 GitHub Release。包内 `config.json` 不会预先写好暂停。
